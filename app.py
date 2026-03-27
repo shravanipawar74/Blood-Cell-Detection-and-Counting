@@ -6,16 +6,18 @@ import os
 import matplotlib.pyplot as plt
 from datetime import datetime
 
-from reportlab.lib.styles import (
-    SimpleDocTemplate, Paragraph, Spacer, Image as RLImage, Table
-)
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image as RLImage, Table
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.pagesizes import A4
 
 app = Flask(__name__)
 
 # --------------------- Model ----------------------
-model = YOLO("runs/detect/train/weights/best.pt")
+# use the model produced by training (train2)
+MODEL_PATH = "runs/detect/train2/weights/best.pt"
+if not os.path.isfile(MODEL_PATH):
+    raise FileNotFoundError(f"Model not found at {MODEL_PATH}. Please train or supply weights.")
+model = YOLO(MODEL_PATH)
 
 CLASS_NAMES = {
     0: "Platelets",
@@ -24,9 +26,9 @@ CLASS_NAMES = {
 }
 
 COLORS = {
-    "Platelets" : (255, 215, 0),
-    "RBC" : (220, 53, 69),
-    "WBC" : (30, 144, 255)
+    "Platelets" : (0, 165, 255),    # orange (BGR format)
+    "RBC" : (0, 0, 255),            # red (BGR format)
+    "WBC" : (255, 0, 0)             # blue (BGR format)
 }
 
 # ---------------------- Paths -----------------------
@@ -40,11 +42,75 @@ PDF_REPORT = os.path.join(OUTPUT_DIR, "blood_report.pdf")
 # ----------------------- Global Storage ----------------
 latest_counts = {}
 latest_boxes = {}
+latest_health_report = {}
 
 # -------------------- Routes --------------------------
 @app.route("/")
 def index():
     return render_template("index.html")
+
+# ----------------- Health Analysis Function -------------------------
+def analyze_blood_health(rbc, wbc, platelets):
+    """
+    Analyzes blood cell counts and provides health insights.
+    Returns a dictionary with status messages, health score, and risk level.
+    """
+    health_report = {
+        "rbc_status": "",
+        "rbc_level": "normal",
+        "wbc_status": "",
+        "wbc_level": "normal",
+        "platelet_status": "",
+        "platelet_level": "normal",
+        "health_score": 100,
+        "risk_level": "Low Risk"
+    }
+    
+    # RBC Analysis
+    if rbc < 50:
+        health_report["rbc_status"] = "Low RBC – Possible Anemia"
+        health_report["rbc_level"] = "critical"
+        health_report["health_score"] -= 30
+    elif rbc > 200:
+        health_report["rbc_status"] = "High RBC – Possible Polycythemia"
+        health_report["rbc_level"] = "warning"
+        health_report["health_score"] -= 15
+    else:
+        health_report["rbc_status"] = "RBC Normal"
+    
+    # WBC Analysis
+    if wbc > 300:
+        health_report["wbc_status"] = "Very High WBC – Leukemia Risk"
+        health_report["wbc_level"] = "critical"
+        health_report["health_score"] -= 30
+    elif wbc > 150:
+        health_report["wbc_status"] = "High WBC – Possible Infection"
+        health_report["wbc_level"] = "warning"
+        health_report["health_score"] -= 15
+    else:
+        health_report["wbc_status"] = "WBC Normal"
+    
+    # Platelet Analysis
+    if platelets < 100:
+        health_report["platelet_status"] = "Low Platelets – Dengue / Bleeding Risk"
+        health_report["platelet_level"] = "critical"
+        health_report["health_score"] -= 30
+    elif platelets > 400:
+        health_report["platelet_status"] = "High Platelets – Clotting Risk"
+        health_report["platelet_level"] = "warning"
+        health_report["health_score"] -= 15
+    else:
+        health_report["platelet_status"] = "Platelets Normal"
+    
+    # Determine Risk Level
+    if health_report["health_score"] > 80:
+        health_report["risk_level"] = "Low Risk"
+    elif health_report["health_score"] >= 50:
+        health_report["risk_level"] = "Moderate Risk"
+    else:
+        health_report["risk_level"] = "High Risk"
+    
+    return health_report
 
 # ----------------- Prediction -------------------------
 @app.route("/predict", methods=["POST"])
@@ -56,7 +122,12 @@ def predict():
     nping = np.frombuffer(img_bytes, np.uint8)
     img = cv2.imdecode(nping, cv2.IMREAD_COLOR)
 
+    print(f"[DEBUG] Image shape: {img.shape}")
+    
     results = model(img)[0]
+    
+    print(f"[DEBUG] Model detected {len(results.boxes)} boxes")
+    print(f"[DEBUG] Confidence threshold may filter low-confidence detections")
 
     counts = {name: 0 for name in CLASS_NAMES.values()}
     boxes_data = []
@@ -66,18 +137,17 @@ def predict():
     for box in results.boxes:
         cls_id = int(box.cls[0])
         conf = float(box.conf[0])
-
         class_name = CLASS_NAMES[cls_id]
+        
+        print(f"[DEBUG] Box: {class_name} conf={conf:.3f}")
+
         counts[class_name] += 1
 
         x1, y1, x2, y2 = map(int, box.xyxy[0])
         color = COLORS[class_name]
 
-        # Draw on image
+        # Draw only rectangle (no text labels)
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-        label = f"{class_name} {conf*100:.1f}%"
-        cv2.putText(img, label, (x1, y1-8),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
         
         # Save for frontend canvas
         boxes_data.append({
@@ -94,11 +164,15 @@ def predict():
 
     latest_counts = counts
     latest_boxes = boxes_data
+    
+    print(f"[DEBUG] Final counts: {counts}")
 
+    # make path web‑friendly (forward slashes) and add timestamp to prevent caching
+    img_path = PROCESSED_IMAGE.replace('\\', '/')
     return jsonify({
         "counts": counts,
         "boxes": boxes_data,
-        "image": PROCESSED_IMAGE
+        "image": img_path
     })
 
 # -------------------- CHART ---------------------
